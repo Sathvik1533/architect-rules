@@ -1,0 +1,153 @@
+name: Architect Rules Compliance (Reusable)
+
+on:
+  workflow_call:
+    inputs:
+      python-version:
+        type: string
+        default: "3.11"
+      coverage-fail-under:
+        type: number
+        default: 80
+      run-migrations:
+        type: bool
+        default: true
+      run-tenant-isolation-tests:
+        type: bool
+        default: true
+      rules-source-repo:
+        description: "owner/repo where the canonical agent-rules.md and checker script live"
+        type: string
+        default: "${{ github.repository_owner }}/architect-rules"
+      rules-source-ref:
+        description: "branch or tag of rules-source-repo to pin to. Use a version tag (e.g. v1.2.0) in production, not 'main' — 'main' means every merge to architect-rules instantly changes CI behavior for every consuming repo simultaneously, with no rollout control."
+        type: string
+        default: "main"
+      diff-line-budget:
+        type: number
+        default: 40
+      diff-file-budget:
+        type: number
+        default: 3
+    secrets:
+      RULES_REPO_TOKEN:
+        description: "Required only if rules-source-repo is private and different from the calling repo. A PAT or GitHub App token with read access to it."
+        required: false
+
+jobs:
+  lint-and-validate:
+    runs-on: ubuntu-latest
+    
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_DB: test_db
+          POSTGRES_USER: test_user
+          POSTGRES_PASSWORD: test_password
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+    
+    steps:
+      - name: Checkout Calling Repo
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      
+      - name: Checkout Canonical Rules Repo
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ inputs.rules-source-repo }}
+          ref: ${{ inputs.rules-source-ref }}
+          token: ${{ secrets.RULES_REPO_TOKEN || secrets.GITHUB_TOKEN }}
+          path: .architect-rules
+      
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ inputs.python-version }}
+          cache: "pip"
+      
+      - name: Install Dependencies (pinned)
+        run: |
+          python -m pip install --upgrade pip
+          if [ ! -f requirements.lock ]; then
+            echo "::error::requirements.lock not found in calling repo. Every project using this reusable workflow must pin its own dependencies."
+            exit 1
+          fi
+          pip install -r requirements.lock
+      
+      - name: Secret Scan
+        uses: gitleaks/gitleaks-action@v2
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      
+      - name: Dependency Vulnerability Scan
+        run: |
+          pip install pip-audit
+          pip-audit -r requirements.lock
+      
+      - name: Check for Local Rules Drift (optional reference copy)
+        run: |
+          # A local agent-rules.md in the project repo is optional — for onboarding
+          # reference only. The canonical copy from .architect-rules is what's
+          # actually enforced. If a local copy exists, it must match; if it doesn't
+          # exist, that's fine, skip.
+          if [ -f agent-rules.md ]; then
+            if ! diff -q agent-rules.md .architect-rules/agent-rules.md > /dev/null; then
+              echo "::error::Local agent-rules.md has drifted from ${{ inputs.rules-source-repo }}@${{ inputs.rules-source-ref }}."
+              diff agent-rules.md .architect-rules/agent-rules.md || true
+              exit 1
+            fi
+          fi
+      
+      - name: Ruff Lint
+        run: ruff check .
+      
+      - name: Ruff Format Check
+        run: ruff format --check .
+      
+      - name: Strict Type Safety (mypy --strict)
+        run: mypy . --strict
+      
+      - name: Agent Rules Compliance Check
+        env:
+          DIFF_LINE_BUDGET: ${{ inputs.diff-line-budget }}
+          DIFF_FILE_BUDGET: ${{ inputs.diff-file-budget }}
+        run: |
+          BASE_REF="origin/${{ github.event.pull_request.base.ref || 'main' }}"
+          git fetch origin ${{ github.event.pull_request.base.ref || 'main' }} --depth=1 || true
+          python .architect-rules/scripts/check_agent_compliance.py "$BASE_REF"
+      
+      - name: Apply Migrations to Clean DB
+        if: ${{ inputs.run-migrations }}
+        env:
+          DATABASE_URL: postgresql+asyncpg://test_user:test_password@localhost:5432/test_db
+        run: alembic upgrade head
+      
+      - name: Run Tests with Coverage Gate
+        env:
+          DATABASE_URL: postgresql+asyncpg://test_user:test_password@localhost:5432/test_db
+          LANGCHAIN_TRACING_V2: "false"
+        run: |
+          pytest --cov=. --cov-report=term-missing --cov-fail-under=${{ inputs.coverage-fail-under }}
+      
+      - name: Tenant Isolation Test Suite
+        if: ${{ inputs.run-tenant-isolation-tests }}
+        env:
+          DATABASE_URL: postgresql+asyncpg://test_user:test_password@localhost:5432/test_db
+        run: |
+          pytest -m tenant_isolation -v
+      
+      - name: Eval Regression Gate
+        run: |
+          if [ -d evals ]; then
+            python -m evals.run --fail-on-regression
+          else
+            echo "::warning::No evals/ directory found — skipping eval regression gate. Add one per llm-engineering-standards.md Section 4/Section 21 of agent-rules.md."
+          fi
