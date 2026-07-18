@@ -133,7 +133,26 @@ Multi-tenant load makes unbounded resource use a production incident, not just a
 - Vector search `top_k` has a hard ceiling enforced at the query layer, not left to caller discretion.
 - Per-tenant rate limiting (Section 12) doubles as a cost control — one tenant's runaway usage should degrade gracefully, not consume budget/capacity meant for others.
 
-## 19. Enforcement Mapping
+## 19. Tool Use & Function Calling
+- Every tool exposed to an LLM has a strict Pydantic/JSON-schema signature — no tool with an untyped or all-optional schema is registered.
+- Tool-call arguments are validated against schema before execution. Malformed arguments are rejected and returned to the model as a typed error, never silently coerced or best-effort parsed.
+- Tools are idempotent, or explicitly guarded against duplicate execution — a model retrying a call after a timeout must not double-write or double-charge.
+- Destructive tools (delete, payment, schema change) require a gate that is not itself LLM-decidable. "Ask the model if it's sure" is not a confirmation step; a hard-coded policy check or human approval is.
+
+## 20. Output Validation & Prompt-Injection Defense
+- Any LLM output destined for structured use (API response, DB write, tool argument) is parsed against a Pydantic schema. Unparseable output is a handled error path, not passed through.
+- Untrusted content — retrieved documents, tool results, user input — is never concatenated into a system-level instruction without clear delimitation, and a model's tool permissions never expand based on content it merely reads. (Full rationale and injection patterns: `llm-engineering-standards.md`.)
+
+## 21. Evaluation Gate
+- A versioned golden dataset (representative inputs + expected behavior) exists per agent/chain.
+- CI runs the eval suite on any change touching a prompt, chain, or model/version string. A regression against the eval baseline fails the build the same as a failing unit test — including on a bare model-version bump, which is a behavior change, not a config no-op.
+
+## 22. MCP Server Usage
+- An agent is granted only the specific MCP tools its task requires — not a blanket connection to every registered server.
+- MCP tool calls go through the same schema-validation and destructive-action gating as Section 19.
+- Every MCP call has a timeout and circuit breaker; an unresponsive MCP server must not hang the agent run indefinitely.
+
+## 23. Enforcement Mapping
 Every rule above is either machine-checked or human-reviewed. If it's neither, it's not actually a rule — it's a hope.
 
 | Rule area | Enforced by | Mechanism |
@@ -153,8 +172,16 @@ Every rule above is either machine-checked or human-reviewed. If it's neither, i
 | No self-merge (Sec 0) | Repo settings | branch protection requiring reviewer ≠ author |
 | Escalation triggers (16) | Human review | PR template checklist; not reliably auto-detectable, treat as reviewer responsibility |
 | Cost/resource ceilings (18) | CI + human review | static check for missing max-retry/top_k config where feasible; otherwise reviewer checklist |
+| Tool schema strictness (19) | CI | schema-lint on tool registration; reject untyped/all-optional tool signatures |
+| Destructive-tool gating (19) | Human review | not automatable — reviewer verifies gate isn't LLM-decidable |
+| Output schema validation (20) | CI | static check: any DB write / tool arg path must pass through a Pydantic model |
+| Prompt-injection handling (20) | Human review | design judgment, see `llm-engineering-standards.md` |
+| Eval regression (21) | CI | golden-dataset eval run; fails build on regression or on prompt/model-version diff with no eval run |
+| MCP least privilege (22) | Human review | reviewer verifies tool grant list matches task scope |
 
-## 20. Repo Protection
+**Note:** chunking, retrieval re-ranking, context-window budgeting, agent memory design, multi-agent coordination, and latency/cost strategy are intentionally *not* in this table — they're design judgment, not something CI can mechanically pass/fail. They're covered as reviewed (not machine-gated) guidance in the companion document `llm-engineering-standards.md`. Putting them in this file as unenforced prose would just recreate the "curl and forget" problem this file exists to avoid.
+
+## 24. Repo Protection
 - Branch protection on `main`: required PR review, required status checks (Section 15) all green, no force-push.
 - `CODEOWNERS` entry requiring a human (not an agent identity) to approve any change to `agent-rules.md` or `.github/workflows/`.
 - Agent commit identities are distinguishable in git history (dedicated bot user or `Co-authored-by` trailer) so a rules violation can be traced to which agent/run produced it.
