@@ -9,6 +9,7 @@ Design assumption: this system serves many concurrent tenants under sustained pr
 - No agent commits directly to `main`. All changes land on a feature branch and merge via PR with required status checks green (Section 15).
 - No agent may edit this file (`agent-rules.md`) or `.github/workflows/*` as part of a code task. Rule changes are a separate, explicitly-labeled human-reviewed PR.
 - An agent that cannot complete a task within its declared scope (Section 7) stops and reports, rather than expanding scope to "finish."
+- No agent identity may approve or merge its own PR. Merge requires a human reviewer, full stop — a green CI run is necessary, not sufficient.
 
 ---
 
@@ -52,6 +53,7 @@ Design assumption: this system serves many concurrent tenants under sustained pr
 - Every agent task declares its file scope before writing code. Touching a file outside declared scope is a violation, even for "obviously related" cleanup.
 - Diff budget: 40 changed lines / 3 files per commit by default. A task requiring more must be explicitly labeled `[scope:large]` in the commit/PR description — unlabeled oversized diffs fail CI (Section 15).
 - No speculative abstraction — no new base classes, plugin systems, or config layers unless the current task requires them today.
+- The diff budget is a size proxy, not a complexity check — a diff under budget can still be over-engineered for the task described. Reviewers reject unexplained padding (added abstractions, unrequested refactors, extra config) even when the line count passes CI. If the PR description doesn't explain why every changed line was necessary for the stated task, that's a review-block, independent of the automated check.
 
 ## 8. Testing & Coverage Gate
 - No merge without a passing test run. Minimum one test per new/changed endpoint or function: primary path + one failure path.
@@ -89,7 +91,49 @@ Design assumption: this system serves many concurrent tenants under sustained pr
 - DB-heavy or LLM-call-heavy endpoints get an explicit concurrency guard (semaphore or queue), not unlimited fan-out per request.
 - No sync/blocking call inside an async request path or LangGraph node without offloading — restated from Section 3 because under load this is the single most common way a "working" service falls over.
 
-## 15. Enforcement Mapping
+## 15. Enforcement Severity Tiers
+Not every violation deserves the same response. Treating all of them identically either makes the pipeline too brittle to use (everything hard-blocks, humans start disabling checks out of friction) or too soft to trust (everything is overridable, so nothing is actually enforced). Split by reversibility and blast radius, not by convenience:
+
+**Hard-block — no override exists, ever, regardless of label or commit message:**
+- Secret/credential literal detected (Section 9)
+- Migration missing a real `downgrade()` (Section 10)
+- Tenant-isolation test failure (Section 13)
+- CORS wildcard origin combined with `allow_credentials=True` (Section 12)
+- Critical/high dependency CVE (Section 11)
+- `agent-rules.md` or `.github/workflows/*` modified outside a dedicated rules-change PR (Section 0)
+
+**Flexible — overridable, but only via a human-applied signal, never an agent-authored one:**
+- Diff budget (Section 7) — override requires a human-applied PR label, not a commit message the agent itself writes. (The `[scope:large]` commit-tag approach described earlier in this doc is a starting point only — treat it as gameable until it's wired to a label a human applies, not text an agent can add to its own commit.)
+- Coverage floor on generated/boilerplate code (Section 8)
+- Missing `response_model` on a documented streaming route (Section 1)
+
+If a check isn't clearly in one of these two lists, that's a sign the check is underspecified — fix that before adding it to CI.
+
+## 16. Human Escalation Triggers
+An agent stops and requests explicit human sign-off — rather than proceeding, however confident — when a task touches:
+- Authentication or authorization logic (login, token issuance/validation, permission checks)
+- Billing, payment, or usage-metering code
+- A column/table drop or rename in a migration
+- Row-Level Security policy changes
+- Any weakening or disabling of an existing CI check, including this compliance script
+- Cross-tenant query logic (anything touching how `tenant_id` filtering is applied or bypassed)
+
+These are stop-conditions, not slow-down-and-be-careful conditions. The agent does not attempt a "safe version" of the change unilaterally — it produces a plan and waits.
+
+## 17. Liability & Accountability
+This file enforces *process* — traceable authorship, required review, automated gates. It does not and cannot make an AI agent liable for anything; liability is an organizational/legal concept, not a CI outcome. Say the ownership explicitly so it isn't silently unassigned:
+- The human who approves and merges a PR is the accountable owner of record for that change, regardless of which agent authored it.
+- Agent commit identities (Section 18) exist so a bad change can be traced to which agent/run produced it — for debugging and process improvement, not to assign it blame in place of the approving human.
+- If your organization needs actual liability allocation (contractual, insurance, compliance), that's a decision for legal/leadership to document separately — this file cannot substitute for it.
+
+## 18. Cost & Resource Guardrails
+Multi-tenant load makes unbounded resource use a production incident, not just a slow response:
+- Per-request cap on LLM calls (e.g. a single request may not fan out into unbounded chain-of-chain calls without an explicit max-call ceiling).
+- Retry loops on chain/node failure have a max attempt count and capped exponential backoff — no unbounded retry-until-success.
+- Vector search `top_k` has a hard ceiling enforced at the query layer, not left to caller discretion.
+- Per-tenant rate limiting (Section 12) doubles as a cost control — one tenant's runaway usage should degrade gracefully, not consume budget/capacity meant for others.
+
+## 19. Enforcement Mapping
 Every rule above is either machine-checked or human-reviewed. If it's neither, it's not actually a rule — it's a hope.
 
 | Rule area | Enforced by | Mechanism |
@@ -106,8 +150,11 @@ Every rule above is either machine-checked or human-reviewed. If it's neither, i
 | Tenant isolation (13) | CI + review | required test class + human review on any query-layer change |
 | Vector pre-filtering (5) | Human review | not reliably AST-checkable; flagged in PR template checklist |
 | Rules-file integrity (Sec 0) | Repo settings | branch protection + CODEOWNERS on `agent-rules.md` |
+| No self-merge (Sec 0) | Repo settings | branch protection requiring reviewer ≠ author |
+| Escalation triggers (16) | Human review | PR template checklist; not reliably auto-detectable, treat as reviewer responsibility |
+| Cost/resource ceilings (18) | CI + human review | static check for missing max-retry/top_k config where feasible; otherwise reviewer checklist |
 
-## 16. Repo Protection
+## 20. Repo Protection
 - Branch protection on `main`: required PR review, required status checks (Section 15) all green, no force-push.
 - `CODEOWNERS` entry requiring a human (not an agent identity) to approve any change to `agent-rules.md` or `.github/workflows/`.
 - Agent commit identities are distinguishable in git history (dedicated bot user or `Co-authored-by` trailer) so a rules violation can be traced to which agent/run produced it.
